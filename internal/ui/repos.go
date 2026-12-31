@@ -42,6 +42,8 @@ type reposView struct {
 	// credentials if empty until loaded.
 	listed      bool
 	namespace   string
+	order       repoOrder
+	orders      []repoOrder
 	list        *list[repoItem]
 	unavailable bool
 }
@@ -87,27 +89,51 @@ func newNamespaceView(namespace string) *reposView {
 	}
 }
 
+type repoOrder string
+
+const (
+	repoByName    repoOrder = "name"
+	repoByPulls   repoOrder = "pulls"
+	repoByStars   repoOrder = "stars"
+	repoByUpdated repoOrder = "updated"
+)
+
+// Higher counts and newer updates come first, with ties broken by name.
+func (o repoOrder) compare(a, b repoItem) int {
+	var c int
+	switch o {
+	case repoByPulls:
+		c = cmp.Compare(b.pulls, a.pulls)
+	case repoByStars:
+		c = cmp.Compare(b.stars, a.stars)
+	case repoByUpdated:
+		c = b.updated.Compare(a.updated)
+	}
+	return cmp.Or(c, cmp.Compare(a.name, b.name))
+}
+
 // namespaceColumn is a column of the namespace view, shown if any
 // repository has a value for it.
 type namespaceColumn struct {
 	column
+	order repoOrder
 	has   func(repoItem) bool
 	value func(repoItem) string
 }
 
 var namespaceColumns = []namespaceColumn{
-	{column{title: "NAME", flex: 1}, func(repoItem) bool { return true }, func(r repoItem) string { return r.name }},
-	{column{title: "VISIBILITY", max: 10}, func(r repoItem) bool { return r.visibility != "" }, func(r repoItem) string { return cmp.Or(r.visibility, "-") }},
-	{column{title: "VERSIONS", max: 8, right: true}, func(r repoItem) bool { return r.artifacts > 0 }, func(r repoItem) string { return fmt.Sprint(r.artifacts) }},
-	{column{title: "PULLS", max: 7, right: true}, func(r repoItem) bool { return r.pulls > 0 }, func(r repoItem) string { return humanCount(r.pulls) }},
-	{column{title: "STARS", max: 6, right: true}, func(r repoItem) bool { return r.stars > 0 }, func(r repoItem) string { return humanCount(int64(r.stars)) }},
-	{column{title: "UPDATED", max: 19}, func(r repoItem) bool { return !r.updated.IsZero() }, func(r repoItem) string { return formatTime(r.updated, "-") }},
-	{column{title: "SOURCE", max: 40}, func(r repoItem) bool { return r.source != "" }, func(r repoItem) string { return cmp.Or(r.source, "-") }},
-	{column{title: "DESCRIPTION", flex: 2}, func(r repoItem) bool { return r.description != "" }, func(r repoItem) string { return r.description }},
+	{column{title: "NAME", flex: 1}, repoByName, func(repoItem) bool { return true }, func(r repoItem) string { return r.name }},
+	{column{title: "VISIBILITY", max: 10}, "", func(r repoItem) bool { return r.visibility != "" }, func(r repoItem) string { return cmp.Or(r.visibility, "-") }},
+	{column{title: "VERSIONS", max: 8, right: true}, "", func(r repoItem) bool { return r.artifacts > 0 }, func(r repoItem) string { return fmt.Sprint(r.artifacts) }},
+	{column{title: "PULLS", max: 7, right: true}, repoByPulls, func(r repoItem) bool { return r.pulls > 0 }, func(r repoItem) string { return humanCount(r.pulls) }},
+	{column{title: "STARS", max: 6, right: true}, repoByStars, func(r repoItem) bool { return r.stars > 0 }, func(r repoItem) string { return humanCount(int64(r.stars)) }},
+	{column{title: "UPDATED", max: 19}, repoByUpdated, func(r repoItem) bool { return !r.updated.IsZero() }, func(r repoItem) string { return formatTime(r.updated, "-") }},
+	{column{title: "SOURCE", max: 40}, "", func(r repoItem) bool { return r.source != "" }, func(r repoItem) string { return cmp.Or(r.source, "-") }},
+	{column{title: "DESCRIPTION", flex: 2}, "", func(r repoItem) bool { return r.description != "" }, func(r repoItem) string { return r.description }},
 }
 
-// setNamespaceColumns picks the columns the repositories have values for.
-func (v *reposView) setNamespaceColumns(repos []repoItem) {
+// setNamespaceRepos offers only the columns and orders with values.
+func (v *reposView) setNamespaceRepos(repos []repoItem) {
 	var cols []namespaceColumn
 	for _, c := range namespaceColumns {
 		if slices.ContainsFunc(repos, c.has) {
@@ -118,8 +144,12 @@ func (v *reposView) setNamespaceColumns(repos []repoItem) {
 		cols = namespaceColumns[:1]
 	}
 	v.list.cols = make([]column, len(cols))
+	v.orders = v.orders[:0]
 	for i, c := range cols {
 		v.list.cols[i] = c.column
+		if c.order != "" {
+			v.orders = append(v.orders, c.order)
+		}
 	}
 	v.list.row = func(r repoItem) []string {
 		out := make([]string, len(cols))
@@ -128,6 +158,11 @@ func (v *reposView) setNamespaceColumns(repos []repoItem) {
 		}
 		return out
 	}
+	if !slices.Contains(v.orders, v.order) {
+		v.order = repoByName
+	}
+	slices.SortFunc(repos, v.order.compare)
+	v.list.setItems(repos)
 }
 
 // humanCount shortens large counts: 1234 → 1.2k, 7123456789 → 7.1B.
@@ -156,7 +191,19 @@ func (v *reposView) count() int {
 func (v *reposView) refreshRows() { v.list.refresh() }
 
 func (v *reposView) hints() []hint {
-	return []hint{{"enter", "tags"}, hintOf(keys.Reload)}
+	h := []hint{{"enter", "tags"}}
+	if len(v.orders) > 1 {
+		var labels []string
+		for _, order := range v.orders {
+			label := string(order)
+			if order == v.order {
+				label = "[" + label + "]"
+			}
+			labels = append(labels, label)
+		}
+		h = append(h, hint{keys.Sort.Help().Key, "sort: " + strings.Join(labels, "/")})
+	}
+	return append(h, hintOf(keys.Reload))
 }
 
 func (v *reposView) setSize(w, h int) {
@@ -226,8 +273,7 @@ func (v *reposView) update(e *env, msg tea.Msg) tea.Cmd {
 		v.unavailable = errors.Is(msg.err, oci.ErrCatalogUnavailable)
 		if errors.Is(msg.err, meta.ErrIncomplete) {
 			// Show what came, and say why the rest is missing.
-			v.setNamespaceColumns(msg.repos)
-			v.list.setItems(msg.repos)
+			v.setNamespaceRepos(msg.repos)
 			return flash(flashWarn, "%v", msg.err)
 		}
 		if msg.err != nil && !v.unavailable {
@@ -239,11 +285,17 @@ func (v *reposView) update(e *env, msg tea.Msg) tea.Cmd {
 			return flashErr(msg.err)
 		}
 		if v.listed {
-			v.setNamespaceColumns(msg.repos)
+			v.setNamespaceRepos(msg.repos)
+		} else {
+			v.list.setItems(msg.repos)
 		}
-		v.list.setItems(msg.repos)
 	case tea.KeyMsg:
 		switch {
+		case key.Matches(msg, keys.Sort) && len(v.orders) > 1:
+			next := (slices.Index(v.orders, v.order) + 1) % len(v.orders)
+			v.order = v.orders[next]
+			slices.SortFunc(v.list.items, v.order.compare)
+			v.list.refresh()
 		case key.Matches(msg, keys.Reload):
 			return v.init(e)
 		case key.Matches(msg, keys.Open):
